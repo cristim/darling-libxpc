@@ -12,6 +12,7 @@
 #include <xpc/private.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/wait.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -155,6 +156,94 @@ static void run_weak(const char* label, int sync) {
 	xpc_release(reply);
 }
 
+// An error is delivered instead of a reply (the service does not exist): it is not a message received from the
+// peer, so it reports no connection, async and sync.
+static void run_error(void) {
+	char name[128];
+	snprintf(name, sizeof name, "org.darlinghq.test.reply-remote-connection.none.%ld", (long)getpid());
+	dispatch_queue_t q = dispatch_queue_create("reply-remote-connection.error", NULL);
+	xpc_connection_t conn = xpc_connection_create_mach_service(name, q, 0);
+	xpc_connection_set_event_handler(conn, ^(xpc_object_t event) { (void)event; });
+	xpc_connection_resume(conn);
+
+	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+	__block int async_is_error = 0, async_has_connection = 0;
+	xpc_connection_send_message_with_reply(conn, hello(), NULL, ^(xpc_object_t r) {
+		void* pool = objc_autoreleasePoolPush();
+		async_is_error = xpc_get_type(r) == XPC_TYPE_ERROR;
+		async_has_connection = xpc_dictionary_get_remote_connection(r) != NULL;
+		objc_autoreleasePoolPop(pool);
+		dispatch_semaphore_signal(done);
+	});
+	if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) {
+		FAIL("error reply, async: no reply within 10 s");
+		return;
+	}
+	if (!async_is_error) {
+		FAIL("error reply, async: a message to a service that does not exist was not answered with an error");
+	} else if (async_has_connection) {
+		FAIL("error reply, async: an error reports a remote connection");
+	} else {
+		printf("PASS: error reply, async, has no remote connection\n");
+	}
+
+	xpc_object_t reply = xpc_connection_send_message_with_reply_sync(conn, hello());
+	if (xpc_get_type(reply) != XPC_TYPE_ERROR) {
+		FAIL("error reply, sync: a message to a service that does not exist was not answered with an error");
+	} else if (remote_of(reply) != NULL) {
+		FAIL("error reply, sync: an error reports a remote connection");
+	} else {
+		printf("PASS: error reply, sync, has no remote connection\n");
+	}
+	xpc_release(reply);
+	xpc_connection_cancel(conn);
+	xpc_release(conn);
+}
+
+// A reply handled after the user released the last reference on the connection, while the connection is still alive
+// (its queue is held up): the reply must be delivered, and storing the connection on it must not abort the process
+// (a connection that was released does not allow weak references). Run in a child process, because the failure
+// is an abort: the parent turns it into a FAIL line.
+static void run_late_reply_in_child(void) {
+	dispatch_queue_t target = dispatch_queue_create("reply-remote-connection.late.target", NULL);
+	dispatch_queue_t replyq = dispatch_queue_create("reply-remote-connection.late.reply", NULL);
+	dispatch_semaphore_t hold_reply = dispatch_semaphore_create(0), hold_target = dispatch_semaphore_create(0);
+	dispatch_semaphore_t handled = dispatch_semaphore_create(0);
+	__block int got_hello = 0;
+	void* conn_id = NULL;
+	__block xpc_connection_t reported = NULL;
+
+	xpc_connection_t conn = xpc_connection_create_mach_service(TEST_SERVICE_NAME, target, 0);
+	conn_id = (void*)conn;
+	xpc_connection_set_event_handler(conn, ^(xpc_object_t event) { (void)event; });
+	xpc_connection_resume(conn);
+	dispatch_async(replyq, ^{ dispatch_semaphore_wait(hold_reply, DISPATCH_TIME_FOREVER); });
+	xpc_connection_send_message_with_reply(conn, hello(), replyq, ^(xpc_object_t r) {
+		void* pool = objc_autoreleasePoolPush();
+		got_hello = is_hello_reply(r);
+		reported = xpc_dictionary_get_remote_connection(r);
+		objc_autoreleasePoolPop(pool);
+		dispatch_semaphore_signal(handled);
+	});
+	usleep(300000); // the reply arrives and waits behind the held reply queue
+	dispatch_async(target, ^{ dispatch_semaphore_wait(hold_target, DISPATCH_TIME_FOREVER); }); // keeps the connection from being torn down
+	xpc_release(conn);
+	usleep(100000);
+	dispatch_semaphore_signal(hold_reply);
+	int timed_out = dispatch_semaphore_wait(handled, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+	dispatch_semaphore_signal(hold_target);
+	if (timed_out) {
+		FAIL("late reply: the reply handler did not run within 10 s");
+	} else if (!got_hello) {
+		FAIL("late reply: the reply handler did not get the server's hello reply");
+	} else if (reported != NULL && (void*)reported != conn_id) {
+		FAIL("late reply: the reply reports a connection that is not the one it arrived on");
+	} else {
+		printf("PASS: reply handled after the last release of the connection\n");
+	}
+	usleep(300000); // let the held-up connection finish its teardown
+}
+
 // Documented: a dictionary created through xpc_dictionary_create_reply has a connection over which a reply message can
 // be sent. The received message is stood in for by a dictionary with a send-once reply port and a remote connection
 // (the private constructors), because delivering one needs a server process.
@@ -193,6 +282,27 @@ static void run_create_reply(void) {
 	xpc_release(conn);
 }
 
+static void run_late_reply(void) {
+	fflush(stdout);
+	pid_t child = fork();
+	if (child < 0) {
+		FAIL("late reply: fork failed");
+		return;
+	}
+	if (child == 0) {
+		run_late_reply_in_child();
+		_exit(failures ? 1 : 0);
+	}
+	int status = 0;
+	if (waitpid(child, &status, 0) != child) {
+		FAIL("late reply: waitpid failed");
+	} else if (WIFSIGNALED(status)) {
+		FAIL("late reply: the process died with signal %d (a weak reference to a connection that was released aborts)", WTERMSIG(status));
+	} else if (WEXITSTATUS(status) != 0) {
+		FAIL("late reply: the child process failed with status %d (it aborts when a weak reference to a released connection is formed)", WEXITSTATUS(status));
+	}
+}
+
 // an optional argument selects one case, to run it in isolation
 static int selected(const char* only, const char* name) {
 	return only == NULL || strcmp(only, name) == 0;
@@ -201,6 +311,10 @@ static int selected(const char* only, const char* name) {
 int main(int argc, char** argv) {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	const char* only = argc > 1 ? argv[1] : NULL;
+
+	if (selected(only, "late")) {
+		run_late_reply(); // first: it forks, before this process has any connection or queue
+	}
 
 	if (selected(only, "local")) {
 		// documented: a dictionary that was not received from a connection has no remote connection
@@ -223,6 +337,9 @@ int main(int argc, char** argv) {
 	if (selected(only, "weak")) {
 		run_weak("weak, async reply", 0);
 		run_weak("weak, sync reply", 1);
+	}
+	if (selected(only, "error")) {
+		run_error();
 	}
 	if (selected(only, "create-reply")) {
 		run_create_reply();

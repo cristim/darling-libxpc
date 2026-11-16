@@ -1105,7 +1105,10 @@ invalid_out:
 		// give it its own autoreleasepool to reduce memory usage
 		// (to ensure that the serializer from before is released)
 		result = [[XPC_CLASS(deserializer) process: reply] retain];
-		// QUIRK: see dmxh_async_reply_handler
+		// QUIRK: like a reply handed to a reply handler, this reply reports the connection it arrived on from
+		// xpc_dictionary_get_remote_connection. Undocumented (the documentation says NULL for dictionaries other
+		// than those received by an event handler or created by xpc_dictionary_create_reply); evidence is inference
+		// only (weakest tier), NEEDS-REAL-MAC. Test: test/reply-remote-connection.c
 		result.associatedConnection = self;
 	}
 
