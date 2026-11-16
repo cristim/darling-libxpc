@@ -205,6 +205,12 @@ static void run_error(void) {
 // (a connection that was released does not allow weak references). Run in a child process, because the failure
 // is an abort: the parent turns it into a FAIL line.
 static void run_late_reply_in_child(void) {
+	{ // start the service first, so the reply of the case below is not delayed by a cold start
+		xpc_connection_t warm = make_connection(NULL);
+		xpc_release(xpc_connection_send_message_with_reply_sync(warm, hello()));
+		xpc_connection_cancel(warm);
+		xpc_release(warm);
+	}
 	dispatch_queue_t target = dispatch_queue_create("reply-remote-connection.late.target", NULL);
 	dispatch_queue_t replyq = dispatch_queue_create("reply-remote-connection.late.reply", NULL);
 	dispatch_semaphore_t hold_reply = dispatch_semaphore_create(0), hold_target = dispatch_semaphore_create(0);
@@ -225,7 +231,7 @@ static void run_late_reply_in_child(void) {
 		objc_autoreleasePoolPop(pool);
 		dispatch_semaphore_signal(handled);
 	});
-	usleep(300000); // the reply arrives and waits behind the held reply queue
+	usleep(1000000); // the reply arrives and waits behind the held reply queue (the hold below only protects a reply that already arrived)
 	dispatch_async(target, ^{ dispatch_semaphore_wait(hold_target, DISPATCH_TIME_FOREVER); }); // keeps the connection from being torn down
 	xpc_release(conn);
 	usleep(100000);
@@ -297,9 +303,9 @@ static void run_late_reply(void) {
 	if (waitpid(child, &status, 0) != child) {
 		FAIL("late reply: waitpid failed");
 	} else if (WIFSIGNALED(status)) {
-		FAIL("late reply: the process died with signal %d (a weak reference to a connection that was released aborts)", WTERMSIG(status));
+		FAIL("late reply: the child process died with signal %d", WTERMSIG(status));
 	} else if (WEXITSTATUS(status) != 0) {
-		FAIL("late reply: the child process failed with status %d (it aborts when a weak reference to a released connection is formed)", WEXITSTATUS(status));
+		FAIL("late reply: the child process exited with status %d", WEXITSTATUS(status));
 	}
 }
 
