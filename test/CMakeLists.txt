@@ -106,3 +106,21 @@ target_link_libraries(libxpc_test_reply_remote_connection
 )
 
 install(TARGETS libxpc_test_reply_remote_connection DESTINATION libexec/darling/usr/libexec)
+
+
+# runs as its own launchd service ("--serve") and as the client of that service
+add_darling_executable(libxpc_test_connection_lifetime connection-lifetime.c)
+
+target_link_libraries(libxpc_test_connection_lifetime
+	xpc_static
+	objc
+)
+
+install(TARGETS libxpc_test_connection_lifetime DESTINATION libexec/darling/usr/libexec)
+
+install(
+	FILES
+		org.darlinghq.libxpc.test-lifetime-service.plist
+	DESTINATION
+		libexec/darling/System/Library/LaunchDaemons
+)
