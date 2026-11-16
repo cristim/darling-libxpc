@@ -97,3 +97,13 @@ target_link_libraries(libxpc_test_handler_race
 )
 
 install(TARGETS libxpc_test_handler_race DESTINATION libexec/darling/usr/libexec)
+
+
+add_darling_executable(libxpc_test_reply_remote_connection reply-remote-connection.c)
+
+target_link_libraries(libxpc_test_reply_remote_connection
+	xpc_static
+	objc
+)
+
+install(TARGETS libxpc_test_reply_remote_connection DESTINATION libexec/darling/usr/libexec)
