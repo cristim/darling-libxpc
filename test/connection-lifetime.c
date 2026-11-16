@@ -528,11 +528,12 @@ int main(int argc, char** argv) {
 
 	CASE("push-delivery", case_push_delivery());
 	CASE("release-reply-20", case_release_reply(20));
-	CASE("release-reply-200", case_release_reply(200));
+	CASE("release-reply-60", case_release_reply(60));
 	CASE("release-noreply-200", case_release_noreply(200));
 	CASE("cancel-release-reply-20", case_cancel_release_reply(20));
 	CASE("cancel-release-reply-60", case_cancel_release_reply(60));
-	CASE("cancel-release-reply-200", case_cancel_release_reply(200));
+	// no 200-connection variant with a reply pending: 200 concurrent connections to a launchd-registered service
+	// wedge the guest's launchd (the parent of this branch too), which makes such a case unusable as a test
 	CASE("cancel-release-noreply-200", case_cancel_release_noreply(200));
 	CASE("send-after-cancel-20", case_send_after_cancel(20));
 	CASE("cancel-error", case_cancel_error());
