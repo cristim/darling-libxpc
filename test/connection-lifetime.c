@@ -268,6 +268,38 @@ static int case_cancel_release_reply(int n) {
 	return atomic_load(&failures);
 }
 
+// the same without a reply handler: the final event is delivered exactly once to every connection
+static int case_cancel_release_noreply(int n) {
+	for (int i = 0; i < n; i++) {
+		rec_t* rec = new_rec();
+		xpc_connection_t c = new_client(rec);
+		xpc_object_t m = request(OP_SILENT, 0);
+		xpc_connection_send_message(c, m);
+		xpc_release(m);
+		xpc_connection_cancel(c);
+		xpc_release(c);
+	}
+	expect_done("cancel and release, no reply", n, 0);
+	if (atomic_load(&g_invalid_events) != n) {
+		FAIL("cancel and release, no reply: %d final events for %d connections", atomic_load(&g_invalid_events), n);
+	}
+	return atomic_load(&failures);
+}
+
+// release without cancel, no reply handler
+static int case_release_noreply(int n) {
+	for (int i = 0; i < n; i++) {
+		rec_t* rec = new_rec();
+		xpc_connection_t c = new_client(rec);
+		xpc_object_t m = request(OP_SILENT, 0);
+		xpc_connection_send_message(c, m);
+		xpc_release(m);
+		xpc_release(c);
+	}
+	expect_done("release without cancel, no reply", n, 0);
+	return atomic_load(&failures);
+}
+
 // the service never answers: cancelling gives the pending reply handler the invalid error (documented), while the
 // caller still holds its reference, and the connection is still there while the handler runs
 static int case_cancel_error(void) {
@@ -300,6 +332,114 @@ static int case_release_error(void) {
 	if (atomic_load(&g_reply_invalid) != 1) {
 		FAIL("release with a pending reply: the reply handler got the invalid error %d times, %d other replies",
 		     atomic_load(&g_reply_invalid), atomic_load(&g_reply_other));
+	}
+	return atomic_load(&failures);
+}
+
+// the reply arrived, the reply queue is busy, the last reference is released: the handler then runs (and uses the
+// connection); the connection stays alive until it returns
+static int case_queued_reply(int cancel, int n) {
+	for (int i = 0; i < n; i++) {
+		dispatch_queue_t rq = dispatch_queue_create("connection-lifetime.reply", NULL);
+		dispatch_semaphore_t gate = dispatch_semaphore_create(0);
+		dispatch_async(rq, ^{ dispatch_semaphore_wait(gate, DISPATCH_TIME_FOREVER); });
+		rec_t* rec = new_rec();
+		xpc_connection_t c = new_client(rec);
+		send_with_reply(c, rec, OP_HELLO, rq, 20000);
+		usleep(150000); // the reply arrives and waits behind the gate
+		if (cancel) {
+			xpc_connection_cancel(c);
+		}
+		xpc_release(c);
+		usleep(50000);
+		dispatch_semaphore_signal(gate);
+	}
+	expect_done(cancel ? "queued reply, cancel and release" : "queued reply, release", n, n);
+	return atomic_load(&failures);
+}
+
+// a message is being handled by the event handler when the last reference is released (with or without cancel): what
+// the handler captured stays valid and the connection is freed only after the handler returned
+static int case_running_handler(int cancel) {
+	rec_t* rec = new_rec();
+	dispatch_semaphore_t inside = dispatch_semaphore_create(0), go = dispatch_semaphore_create(0);
+	__block atomic_int first = 1;
+	xpc_connection_t c = xpc_connection_create_mach_service(LIFETIME_SERVICE_NAME, client_queue(), 0);
+	xpc_connection_set_context(c, rec);
+	xpc_connection_set_finalizer_f(c, rec_finalizer);
+	xpc_connection_set_event_handler(c, ^(xpc_object_t event) {
+		if (event != XPC_ERROR_CONNECTION_INVALID && atomic_exchange(&first, 0)) {
+			handler_enter(rec);
+			dispatch_semaphore_signal(inside);
+			dispatch_semaphore_wait(go, DISPATCH_TIME_FOREVER);
+			usleep(50000);
+			atomic_fetch_add(&g_messages, 1);
+			handler_leave(rec);
+			return;
+		}
+		event_body(rec, event);
+	});
+	xpc_connection_resume(c);
+	xpc_object_t m = request(OP_PUSH, 1);
+	xpc_connection_send_message(c, m);
+	xpc_release(m);
+	if (dispatch_semaphore_wait(inside, dispatch_time(DISPATCH_TIME_NOW, WAIT_SECONDS * NSEC_PER_SEC))) {
+		FAIL("running handler: the service's message did not arrive");
+		return atomic_load(&failures);
+	}
+	if (cancel) {
+		xpc_connection_cancel(c);
+	}
+	xpc_release(c);
+	usleep(100000);
+	dispatch_semaphore_signal(go);
+	expect_done(cancel ? "running handler, cancel and release" : "running handler, release", 1, 0);
+	return atomic_load(&failures);
+}
+
+// control for the cases above: messages the service pushes arrive at the event handler
+static int case_push_delivery(void) {
+	rec_t* rec = new_rec();
+	xpc_connection_t c = new_client(rec);
+	xpc_object_t m = request(OP_PUSH, 5);
+	xpc_connection_send_message(c, m);
+	xpc_release(m);
+	if (!wait_until(^int { return atomic_load(&g_messages) >= 5; })) {
+		FAIL("push: %d of 5 pushed messages arrived after %d s", atomic_load(&g_messages), WAIT_SECONDS);
+	}
+	xpc_connection_cancel(c);
+	xpc_release(c);
+	expect_done("push", 1, 0);
+	return atomic_load(&failures);
+}
+
+// messages keep arriving while the last reference is released
+static int case_message_flood(int n, int pushes) {
+	for (int i = 0; i < n; i++) {
+		rec_t* rec = new_rec();
+		xpc_connection_t c = new_client(rec);
+		xpc_object_t m = request(OP_PUSH, pushes);
+		xpc_connection_send_message(c, m);
+		xpc_release(m);
+		usleep((i % 4) * 1500);
+		xpc_release(c);
+	}
+	expect_done("messages while released", n, 0);
+	return atomic_load(&failures);
+}
+
+// sending after cancelling: the reply handler is still called, with the invalid error
+static int case_send_after_cancel(int n) {
+	for (int i = 0; i < n; i++) {
+		rec_t* rec = new_rec();
+		xpc_connection_t c = new_client(rec);
+		xpc_connection_cancel(c);
+		send_with_reply(c, rec, OP_HELLO, client_queue(), 0);
+		xpc_release(c);
+	}
+	expect_done("send after cancel", n, n);
+	if (atomic_load(&g_reply_invalid) != n) {
+		FAIL("send after cancel: %d of %d reply handlers got the invalid error", atomic_load(&g_reply_invalid), n);
 	}
 	return atomic_load(&failures);
 }
@@ -386,13 +526,22 @@ int main(int argc, char** argv) {
 
 	for (int round = 0; round < repeat; round++) {
 
+	CASE("push-delivery", case_push_delivery());
 	CASE("release-reply-20", case_release_reply(20));
 	CASE("release-reply-200", case_release_reply(200));
+	CASE("release-noreply-200", case_release_noreply(200));
 	CASE("cancel-release-reply-20", case_cancel_release_reply(20));
 	CASE("cancel-release-reply-60", case_cancel_release_reply(60));
 	CASE("cancel-release-reply-200", case_cancel_release_reply(200));
+	CASE("cancel-release-noreply-200", case_cancel_release_noreply(200));
+	CASE("send-after-cancel-20", case_send_after_cancel(20));
 	CASE("cancel-error", case_cancel_error());
 	CASE("release-error", case_release_error());
+	CASE("queued-reply-release", case_queued_reply(0, 10));
+	CASE("queued-reply-cancel-release", case_queued_reply(1, 10));
+	CASE("running-handler-release", case_running_handler(0));
+	CASE("running-handler-cancel-release", case_running_handler(1));
+	CASE("message-flood", case_message_flood(50, 20));
 	}
 
 	return bad ? 1 : 0;
