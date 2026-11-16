@@ -1,8 +1,8 @@
 // Plain-guest test: which connection xpc_dictionary_get_remote_connection reports for a reply.
 // Needs the launchd test service (launchd-service/, plist installed with the tests) to be registered; the service
 // answers a "hello" message with a "hello" reply.
-//   Documented (xpc_dictionary_get_remote_connection): "any other dictionary" than one received by an event handler
-//   or created by xpc_dictionary_create_reply gets NULL.
+//   Documented (xpc_dictionary_get_remote_connection): a dictionary created through xpc_dictionary_create_reply has a
+//   connection over which a reply can be sent; "any other dictionary" gets NULL.
 //   QUIRK (undocumented, inference only, NEEDS-REAL-MAC): a reply handed to a reply handler, or returned by
 //   xpc_connection_send_message_with_reply_sync, reports the connection it arrived on, like a message handed to the
 //   event handler. The weak-reference cases pin our choice that the dictionary does not keep the connection alive.
@@ -155,6 +155,44 @@ static void run_weak(const char* label, int sync) {
 	xpc_release(reply);
 }
 
+// Documented: a dictionary created through xpc_dictionary_create_reply has a connection over which a reply message can
+// be sent. The received message is stood in for by a dictionary with a send-once reply port and a remote connection
+// (the private constructors), because delivering one needs a server process.
+static void run_create_reply(void) {
+	xpc_connection_t conn = make_connection(NULL);
+	mach_port_t receive = MACH_PORT_NULL, once = MACH_PORT_NULL;
+	mach_msg_type_name_t acquired = 0;
+	if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &receive) != KERN_SUCCESS ||
+	    mach_port_extract_right(mach_task_self(), receive, MACH_MSG_TYPE_MAKE_SEND_ONCE, &once, &acquired) != KERN_SUCCESS) {
+		FAIL("create_reply: could not make a send-once right");
+		return;
+	}
+	xpc_object_t original = _xpc_dictionary_create_reply_with_port(once);
+	_xpc_dictionary_set_remote_connection(original, conn);
+	if (!xpc_dictionary_expects_reply(original)) {
+		FAIL("create_reply: the stand-in message does not expect a reply");
+		return;
+	}
+	xpc_object_t reply = xpc_dictionary_create_reply(original);
+	if (reply == NULL) {
+		FAIL("create_reply: no reply dictionary for a message that expects one");
+	} else if (remote_of(reply) != conn) {
+		FAIL("create_reply: the reply dictionary reports %p, expected the connection %p", (void*)remote_of(reply), (void*)conn);
+	} else {
+		printf("PASS: xpc_dictionary_create_reply keeps the remote connection\n");
+	}
+	if (xpc_dictionary_create_reply(original) != NULL) {
+		FAIL("create_reply: a second reply dictionary was created for the same message");
+	}
+	if (reply) {
+		xpc_release(reply);
+	}
+	xpc_release(original);
+	mach_port_mod_refs(mach_task_self(), receive, MACH_PORT_RIGHT_RECEIVE, -1);
+	xpc_connection_cancel(conn);
+	xpc_release(conn);
+}
+
 // an optional argument selects one case, to run it in isolation
 static int selected(const char* only, const char* name) {
 	return only == NULL || strcmp(only, name) == 0;
@@ -185,6 +223,9 @@ int main(int argc, char** argv) {
 	if (selected(only, "weak")) {
 		run_weak("weak, async reply", 0);
 		run_weak("weak, sync reply", 1);
+	}
+	if (selected(only, "create-reply")) {
+		run_create_reply();
 	}
 	return failures ? 1 : 0;
 }
