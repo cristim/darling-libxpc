@@ -164,6 +164,15 @@ static audit_token_t* get_audit_token(mach_msg_header_t* header) {
 	return token;
 };
 
+// What a reply handler (or a synchronous send) gets when the reply will never arrive. A connection that was cancelled,
+// or can never connect, is invalid; a peer that went away is an interruption, from which a named connection can recover.
+static xpc_object_t lost_reply_error(struct xpc_connection_s* this) {
+	if (this->service_name && !this->lookup_failed && !atomic_load(&this->cancel_requested)) {
+		return XPC_ERROR_CONNECTION_INTERRUPTED;
+	}
+	return XPC_ERROR_CONNECTION_INVALID;
+};
+
 // Swaps the handler slot under the lock; the caller releases the returned old block outside it.
 static xpc_handler_t exchange_event_handler(XPC_CLASS(connection)* self, xpc_handler_t newHandler) {
 	XPC_THIS_DECL(connection);
@@ -425,11 +434,7 @@ static void dmxh_async_reply_handler(void* self_context, dispatch_mach_reason_t 
 				// if the message is only a header, it means that the remote peer disconnected/crashed
 				xpc_log(connection, "connection %p: async reply handler received empty message due to peer disconnect", this);
 				mach_msg_destroy(header);
-				if (this->service_name && !this->lookup_failed) {
-					result = XPC_ERROR_CONNECTION_INTERRUPTED;
-				} else {
-					result = XPC_ERROR_CONNECTION_INVALID;
-				}
+				result = lost_reply_error(this);
 				goto handle_it;
 			}
 
@@ -452,11 +457,7 @@ static void dmxh_async_reply_handler(void* self_context, dispatch_mach_reason_t 
 		case DISPATCH_MACH_ASYNC_WAITER_DISCONNECTED: {
 			xpc_log(connection, "connection %p: async reply handler was informed that we were cancelled while waiting", this);
 			mach_msg_destroy(header);
-			if (this->service_name && !this->lookup_failed) {
-				result = XPC_ERROR_CONNECTION_INTERRUPTED;
-			} else {
-				result = XPC_ERROR_CONNECTION_INVALID;
-			}
+			result = lost_reply_error(this);
 		} break;
 
 		default: {
@@ -600,6 +601,7 @@ OS_OBJECT_USES_XREF_DISPOSE();
 		xpc_abort("last reference to a suspended connection was released");
 	}
 
+	atomic_store(&this->cancel_requested, true);
 	if (this->mach_ctx) {
 		dispatch_mach_cancel(this->mach_ctx);
 	}
@@ -949,6 +951,7 @@ invalid_out:
 {
 	XPC_THIS_DECL(connection);
 	this->suspension_count = 0;
+	atomic_store(&this->cancel_requested, true);
 	dispatch_mach_cancel(this->mach_ctx);
 }
 
@@ -1054,11 +1057,7 @@ invalid_out:
 	}
 
 	if (!reply) {
-		if (this->service_name && !this->lookup_failed) {
-			return XPC_ERROR_CONNECTION_INTERRUPTED;
-		} else {
-			return XPC_ERROR_CONNECTION_INVALID;
-		}
+		return lost_reply_error(this);
 	}
 
 	header = dispatch_mach_msg_get_msg(reply, NULL);
@@ -1066,11 +1065,7 @@ invalid_out:
 	if (header->msgh_size == sizeof(mach_msg_header_t)) {
 		// if the message is only a header, it means that the remote peer disconnected/crashed
 		mach_msg_destroy(header);
-		if (this->service_name && !this->lookup_failed) {
-			return XPC_ERROR_CONNECTION_INTERRUPTED;
-		} else {
-			return XPC_ERROR_CONNECTION_INVALID;
-		}
+		return lost_reply_error(this);
 	}
 
 	@autoreleasepool {

@@ -97,6 +97,9 @@ struct xpc_connection_s {
 	xpc_finalizer_t finalizer;
 	atomic_intmax_t suspension_count;
 	bool is_cancelled;
+	// set when the user cancelled the connection or released its last reference; replies that never arrive are then
+	// reported as invalid rather than interrupted
+	atomic_bool cancel_requested;
 	// set when the named service couldn't be looked up; the connection is invalid, not interrupted
 	bool lookup_failed;
 
