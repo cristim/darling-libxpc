@@ -104,6 +104,9 @@ struct xpc_connection_s {
 	atomic_intmax_t suspension_count;
 	atomic_bool cancel_called;
 	bool is_cancelled;
+	// why the connection became invalid: a static string, written once (the first reason wins) and read by
+	// xpc_connection_copy_invalidation_reason; NULL while the connection has not been invalidated
+	const char* _Atomic invalidation_reason;
 	// set when the named service couldn't be looked up; the connection is invalid, not interrupted
 	atomic_bool lookup_failed;
 	// the instance of a multiple-instance service this client connects to
@@ -147,6 +150,8 @@ struct xpc_connection_s {
 - (void)resume;
 - (void)suspend;
 - (void)cancel;
+// a malloc'd description of why the connection was invalidated, or NULL if it has not been
+- (char*)copyInvalidationReason;
 - (void)releasePortsAfterCancel;
 
 /**
