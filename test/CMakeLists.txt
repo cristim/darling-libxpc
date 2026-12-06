@@ -168,3 +168,12 @@ target_link_libraries(libxpc_test_missing_service_stress
 )
 
 install(TARGETS libxpc_test_missing_service_stress DESTINATION libexec/darling/usr/libexec)
+
+add_darling_executable(libxpc_test_send_cancel_race send-cancel-race.c)
+
+target_link_libraries(libxpc_test_send_cancel_race
+	xpc_static
+	objc
+)
+
+install(TARGETS libxpc_test_send_cancel_race DESTINATION libexec/darling/usr/libexec)
