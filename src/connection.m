@@ -33,6 +33,10 @@
 
 static void xpc_conn_note_invalidation(struct xpc_connection_s* this, const char* reason);
 
+// STAGE-ONLY TRACE (never upstream), lane runbtn: DARLING_XPC_TRACE=1 logs connection creation, service lookup results,
+// invalidation reasons, error events and sends of this library's connections to stderr.
+#define XPCTRACE(...) do { if (getenv("DARLING_XPC_TRACE")) { fprintf(stderr, "XPCTRACE pid=%d ", getpid()); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); fflush(stderr); } } while (0)
+
 XPC_CLASS_SYMBOL_DECL(connection);
 
 XPC_GENARR_DEF(connection, XPC_CLASS(connection)*, /* non-static */);
@@ -185,6 +189,8 @@ static void call_event_handler(XPC_CLASS(connection)* self, xpc_object_t event) 
 	}
 	pthread_mutex_unlock(&this->event_handler_lock);
 
+	if (event && xpc_get_type(event) == XPC_TYPE_ERROR)
+		XPCTRACE("event handler of connection %p (service %s) gets an error event: %s", self, this->service_name ? this->service_name : "(anonymous)", xpc_dictionary_get_string(event, XPC_ERROR_KEY_DESCRIPTION) ?: "(no description)");
 	if (handler) {
 		handler(event);
 		Block_release(handler);
@@ -521,6 +527,7 @@ static dispatch_queue_t connection_copy_target_queue(XPC_CLASS(connection)* self
 // cancellation it triggers.
 static void xpc_conn_note_invalidation(struct xpc_connection_s* this, const char* reason) {
 	const char* expected = NULL;
+	XPCTRACE("connection %p (service %s) invalidation noted: %s", this, this->service_name ? this->service_name : "(anonymous)", reason);
 	atomic_compare_exchange_strong(&this->invalidation_reason, &expected, reason);
 };
 
@@ -915,6 +922,7 @@ OS_OBJECT_USES_XREF_DISPOSE();
 	} else if (this->service_name) {
 		// client for named server
 		xpc_bundle_services_register_loaded();
+		XPCTRACE("connection %p activating, looking up service %s (instance %d)", this, this->service_name, this->has_instance ? 1 : 0);
 		if (this->has_instance) {
 			// launchd starts a process for each instance of a service that
 			// declares multiple instances, and gives the same one to all
@@ -923,6 +931,7 @@ OS_OBJECT_USES_XREF_DISPOSE();
 		} else {
 			status = bootstrap_look_up(bootstrap_port, this->service_name, &this->checkin_port);
 		}
+		XPCTRACE("connection %p lookup of service %s -> kern_return %d checkin_port 0x%x", this, this->service_name, status, this->checkin_port);
 		if (status != KERN_SUCCESS) {
 			xpc_log_error(connection, "failed to lookup service with name \"%s\"", this->service_name);
 			goto invalid_out;
@@ -1314,11 +1323,13 @@ invalid_out:
 
 XPC_EXPORT
 xpc_connection_t xpc_connection_create(const char* name, dispatch_queue_t targetq) {
+	XPCTRACE("xpc_connection_create name=%s", name ? name : "(anonymous)");
 	return [[XPC_CLASS(connection) alloc] initAsClientForService: name queue: targetq];
 };
 
 XPC_EXPORT
 xpc_connection_t xpc_connection_create_mach_service(const char* name, dispatch_queue_t targetq, uint64_t flags) {
+	XPCTRACE("xpc_connection_create_mach_service name=%s flags=0x%llx", name ? name : "(anonymous)", (unsigned long long) flags);
 	if (flags & XPC_CONNECTION_MACH_SERVICE_LISTENER) {
 		return xpc_connection_create_listener(name, targetq);
 	} else {
@@ -1364,6 +1375,7 @@ void xpc_connection_resume(xpc_connection_t xconn) {
 
 XPC_EXPORT
 void xpc_connection_send_message(xpc_connection_t xconn, xpc_object_t xmsg) {
+	XPCTRACE("send_message on %p (service %s)", xconn, xpc_connection_get_name(xconn) ?: "(anonymous)");
 	TO_OBJC_CHECKED(connection, xconn, conn) {
 		TO_OBJC_CHECKED(dictionary, xmsg, msg) {
 			return [conn sendMessage: msg];
@@ -1380,6 +1392,7 @@ void xpc_connection_send_barrier(xpc_connection_t xconn, dispatch_block_t barrie
 
 XPC_EXPORT
 void xpc_connection_send_message_with_reply(xpc_connection_t xconn, xpc_object_t xmsg, dispatch_queue_t replyq, xpc_handler_t handler) {
+	XPCTRACE("send_message_with_reply on %p (service %s)", xconn, xpc_connection_get_name(xconn) ?: "(anonymous)");
 	TO_OBJC_CHECKED(connection, xconn, conn) {
 		TO_OBJC_CHECKED(dictionary, xmsg, msg) {
 			return [conn sendMessage: msg queue: replyq withReply: handler];
@@ -1504,6 +1517,7 @@ void xpc_connection_set_privileged(xpc_connection_t xconn) {
 
 XPC_EXPORT
 void xpc_connection_activate(xpc_connection_t xconn) {
+	XPCTRACE("xpc_connection_activate %p", xconn);
 	TO_OBJC_CHECKED(connection, xconn, conn) {
 		[conn activateConsumingSuspension: YES];
 	}
