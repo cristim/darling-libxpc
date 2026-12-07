@@ -50,6 +50,11 @@ typedef struct xpc_connection_reply_context_s {
 	// An internal reference, so the connection outlives its pending replies:
 	// libdispatch can deliver them after the last user reference is gone.
 	XPC_CLASS(connection)* connection;
+	// STAGE TRACE (xpcr, never upstream)
+	struct xpc_connection_reply_context_s *xpcr_next, *xpcr_prev;
+	double xpcr_created;
+	int xpcr_send_result, xpcr_send_error;
+	void* xpcr_conn;
 } xpc_connection_reply_context_t;
 
 XPC_GENARR_DECL(connection, XPC_CLASS(connection)*, /* non-static */);

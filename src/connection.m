@@ -33,6 +33,38 @@
 
 static void xpc_conn_note_invalidation(struct xpc_connection_s* this, const char* reason);
 
+// ---- STAGE TRACE (xpcr lane, never upstream): where do reply handlers get lost? -------------------------------------
+#include <time.h>
+#include <stdio.h>
+static pthread_mutex_t xpcr_lock = PTHREAD_MUTEX_INITIALIZER;
+static xpc_connection_reply_context_t* xpcr_live;
+static atomic_long xpcr_n[40];
+enum { XN_CTX_CREATED, XN_CTX_DESTROYED, XN_ASYNC_RECV, XN_ASYNC_RECV_EMPTY, XN_ASYNC_WAITER_DISC, XN_DIRECT_FAIL_REPLY, XN_DIRECT_FAIL_NOREPLY,
+       XN_EARLY_INVALID, XN_SYNC_CALLS, XN_SYNC_NOREPLY, XN_SYNC_EMPTY, XN_SYNC_OK, XN_SEND_RES_SENT, XN_SEND_RES_DEFERRED, XN_SEND_RES_FAILED,
+       XN_EV_RECV = 16 /* +reason up to 16 */ };
+static double xpcr_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+#define XPCR(i) atomic_fetch_add(&xpcr_n[i], 1)
+__attribute__((visibility("default"))) void xpcr_trace_dump(const char* tag) {
+	FILE* f = stderr;
+	pthread_mutex_lock(&xpcr_lock);
+	fprintf(f, "XPCR[%s] pid %d ctx created=%ld destroyed=%ld live-now:", tag ? tag : "", getpid(), atomic_load(&xpcr_n[XN_CTX_CREATED]), atomic_load(&xpcr_n[XN_CTX_DESTROYED]));
+	long live = 0; for (xpc_connection_reply_context_t* c = xpcr_live; c; c = c->xpcr_next) live++;
+	fprintf(f, " %ld\n", live);
+	fprintf(f, "XPCR async: recv=%ld recv_empty(peer gone)=%ld waiter_disconnected=%ld | direct send failed: with_reply=%ld no_reply=%ld | early_invalid=%ld\n",
+		atomic_load(&xpcr_n[XN_ASYNC_RECV]), atomic_load(&xpcr_n[XN_ASYNC_RECV_EMPTY]), atomic_load(&xpcr_n[XN_ASYNC_WAITER_DISC]),
+		atomic_load(&xpcr_n[XN_DIRECT_FAIL_REPLY]), atomic_load(&xpcr_n[XN_DIRECT_FAIL_NOREPLY]), atomic_load(&xpcr_n[XN_EARLY_INVALID]));
+	fprintf(f, "XPCR sync: calls=%ld ok=%ld empty_reply=%ld no_reply(nil)=%ld | send results (reply sends): sent=%ld deferred=%ld failed=%ld\n",
+		atomic_load(&xpcr_n[XN_SYNC_CALLS]), atomic_load(&xpcr_n[XN_SYNC_OK]), atomic_load(&xpcr_n[XN_SYNC_EMPTY]), atomic_load(&xpcr_n[XN_SYNC_NOREPLY]),
+		atomic_load(&xpcr_n[XN_SEND_RES_SENT]), atomic_load(&xpcr_n[XN_SEND_RES_DEFERRED]), atomic_load(&xpcr_n[XN_SEND_RES_FAILED]));
+	fprintf(f, "XPCR mach events:");
+	for (int i = 0; i < 16; i++) if (atomic_load(&xpcr_n[XN_EV_RECV + i])) fprintf(f, " %d=%ld", i, atomic_load(&xpcr_n[XN_EV_RECV + i]));
+	fprintf(f, "\n");
+	double now = xpcr_now(); int shown = 0;
+	for (xpc_connection_reply_context_t* c = xpcr_live; c && shown < 30; c = c->xpcr_next, shown++)
+		fprintf(f, "XPCR LIVE ctx %p conn %p age %.2fs sendResult=%d sendError=0x%x\n", c, c->xpcr_conn, now - c->xpcr_created, c->xpcr_send_result, c->xpcr_send_error);
+	pthread_mutex_unlock(&xpcr_lock);
+}
+
 XPC_CLASS_SYMBOL_DECL(connection);
 
 XPC_GENARR_DEF(connection, XPC_CLASS(connection)*, /* non-static */);
@@ -84,6 +116,11 @@ static xpc_connection_reply_context_t* xpc_connection_reply_context_create(XPC_C
 	_os_object_retain_internal(connection);
 
 	xpc_log_debug(connection, "created reply context %p (with handler %p and queue %p)", context, context->handler, context->queue);
+	XPCR(XN_CTX_CREATED);
+	context->xpcr_created = xpcr_now(); context->xpcr_conn = connection; context->xpcr_send_result = -1; context->xpcr_send_error = 0;
+	pthread_mutex_lock(&xpcr_lock);
+	context->xpcr_prev = NULL; context->xpcr_next = xpcr_live; if (xpcr_live) xpcr_live->xpcr_prev = context; xpcr_live = context;
+	pthread_mutex_unlock(&xpcr_lock);
 
 	return context;
 };
@@ -91,6 +128,11 @@ static xpc_connection_reply_context_t* xpc_connection_reply_context_create(XPC_C
 static void xpc_connection_reply_context_destroy(xpc_connection_reply_context_t* context) {
 	xpc_log_debug(connection, "destroying reply context %p (with handler %p and queue %p)", context, context->handler, context->queue);
 	XPC_CLASS(connection)* connection = context->connection;
+	XPCR(XN_CTX_DESTROYED);
+	pthread_mutex_lock(&xpcr_lock);
+	if (context->xpcr_prev) context->xpcr_prev->xpcr_next = context->xpcr_next; else xpcr_live = context->xpcr_next;
+	if (context->xpcr_next) context->xpcr_next->xpcr_prev = context->xpcr_prev;
+	pthread_mutex_unlock(&xpcr_lock);
 	Block_release(context->handler);
 	[context->queue release];
 	free(context);
@@ -201,6 +243,7 @@ static void dispatch_mach_handler(void* context, dispatch_mach_reason_t reason, 
 	XPC_THIS_DECL(connection);
 
 	xpc_log_debug(connection, "connection %p: handler got event %lu (%s)\n", self, reason, reason_to_string(reason));
+	if (reason < 16) XPCR(XN_EV_RECV + reason);
 
 	switch (reason) {
 		case DISPATCH_MACH_MESSAGE_RECEIVED: {
@@ -399,6 +442,7 @@ static bool dmxh_direct_message_handler(void* context, dispatch_mach_reason_t re
 		case DISPATCH_MACH_MESSAGE_SEND_FAILED: /* fallthrough */
 		case DISPATCH_MACH_MESSAGE_NOT_SENT: {
 			mach_msg_header_t* header = dispatch_mach_msg_get_msg(message, NULL);
+			XPCR((MACH_MSGH_BITS_LOCAL(header->msgh_bits) & MACH_MSG_TYPE_MAKE_SEND_ONCE) ? XN_DIRECT_FAIL_REPLY : XN_DIRECT_FAIL_NOREPLY);
 			handle_send_result(message, reason, error, MACH_MSGH_BITS_LOCAL(header->msgh_bits) & MACH_MSG_TYPE_MAKE_SEND_ONCE);
 			return true;
 		} break;
@@ -439,6 +483,7 @@ static void dmxh_async_reply_handler(void* self_context, dispatch_mach_reason_t 
 			}
 
 			if (header->msgh_size == sizeof(mach_msg_header_t)) {
+				XPCR(XN_ASYNC_RECV_EMPTY);
 				// if the message is only a header, it means that the remote peer disconnected/crashed
 				xpc_log(connection, "connection %p: async reply handler received empty message due to peer disconnect", this);
 				mach_msg_destroy(header);
@@ -450,6 +495,7 @@ static void dmxh_async_reply_handler(void* self_context, dispatch_mach_reason_t 
 				goto handle_it;
 			}
 
+			XPCR(XN_ASYNC_RECV);
 			[message retain]; // because the deserializer consumes a reference on the message
 			XPC_CLASS(dictionary)* reply = [XPC_CLASS(deserializer) process: message];
 			if (!reply) {
@@ -466,6 +512,7 @@ static void dmxh_async_reply_handler(void* self_context, dispatch_mach_reason_t 
 		} break;
 
 		case DISPATCH_MACH_ASYNC_WAITER_DISCONNECTED: {
+			XPCR(XN_ASYNC_WAITER_DISC);
 			xpc_log(connection, "connection %p: async reply handler was informed that we were cancelled while waiting", this);
 			mach_msg_destroy(header);
 			if (this->service_name && !atomic_load_explicit(&this->lookup_failed, memory_order_acquire)) {
@@ -1178,6 +1225,7 @@ invalid_out:
 	@autoreleasepool {
 		XPC_THIS_DECL(connection);
 		if (!this->mach_ctx || atomic_load_explicit(&this->lookup_failed, memory_order_acquire)) {
+			XPCR(XN_EARLY_INVALID);
 			if (handler) {
 				dispatch_queue_t q = connection_copy_reply_queue(queue);
 				xpc_handler_t copy = Block_copy(handler);
@@ -1216,6 +1264,8 @@ invalid_out:
 		dispatch_set_context(message, context);
 
 		dispatch_mach_send_with_result_and_async_reply_4libxpc(this->mach_ctx, message, 0, 0, &sendResult, &sendError);
+		context->xpcr_send_result = (int)sendResult; context->xpcr_send_error = (int)sendError;
+		XPCR(sendResult == DISPATCH_MACH_MESSAGE_SENT ? XN_SEND_RES_SENT : sendResult == DISPATCH_MACH_NEEDS_DEFERRED_SEND ? XN_SEND_RES_DEFERRED : XN_SEND_RES_FAILED);
 
 		handle_send_result(message, sendResult, sendError, true);
 		// no need to call the user handler or destroy the context on error
@@ -1254,7 +1304,9 @@ invalid_out:
 			xpc_abort("failed to finalize message");
 		}
 
+		XPCR(XN_SYNC_CALLS);
 		reply = dispatch_mach_send_with_result_and_wait_for_reply(this->mach_ctx, message, 0, 0, &sendResult, &sendError);
+		if (!reply) XPCR(XN_SYNC_NOREPLY);
 
 		handle_send_result(message, sendResult, sendError, true);
 	}
@@ -1270,6 +1322,7 @@ invalid_out:
 	header = dispatch_mach_msg_get_msg(reply, NULL);
 
 	if (header->msgh_size == sizeof(mach_msg_header_t)) {
+		XPCR(XN_SYNC_EMPTY);
 		// if the message is only a header, it means that the remote peer disconnected/crashed
 		mach_msg_destroy(header);
 		if (this->service_name && !atomic_load_explicit(&this->lookup_failed, memory_order_acquire)) {
