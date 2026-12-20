@@ -480,6 +480,10 @@ xpc_object_t xpc_dictionary_create_reply(xpc_object_t xorig) {
 		dict.outgoingPort = orig.incomingPort;
 		orig.incomingPort = MACH_PORT_NULL;
 
+		// documented (xpc_dictionary_get_remote_connection): a dictionary created through xpc_dictionary_create_reply
+		// has a connection over which a reply message can be sent
+		dict.associatedConnection = orig.associatedConnection;
+
 		return dict;
 	}
 	return NULL;

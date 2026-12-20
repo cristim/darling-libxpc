@@ -368,6 +368,7 @@ static void dmxh_async_reply_handler(void* self_context, dispatch_mach_reason_t 
 	XPC_THIS_DECL(connection);
 	xpc_connection_reply_context_t* context = dispatch_get_context(message);
 	xpc_object_t result = NULL;
+	XPC_CLASS(dictionary)* reply = nil;
 	mach_msg_header_t* header = dispatch_mach_msg_get_msg(message, NULL);
 	mach_port_t localPort = header->msgh_local_port;
 	audit_token_t* token = NULL;
@@ -395,10 +396,18 @@ static void dmxh_async_reply_handler(void* self_context, dispatch_mach_reason_t 
 			}
 
 			[message retain]; // because the deserializer consumes a reference on the message
-			result = [XPC_CLASS(deserializer) process: message];
-			if (!result) {
+			reply = [XPC_CLASS(deserializer) process: message];
+			if (!reply) {
 				xpc_abort("failed to deserialize reply");
 			}
+			// QUIRK: a reply handed to a reply handler (or returned by the synchronous send) reports the connection it
+			// arrived on from xpc_dictionary_get_remote_connection, like a message handed to the event handler.
+			// The documentation covers only dictionaries received by an event handler and created by
+			// xpc_dictionary_create_reply; "any other dictionary" is documented as NULL.
+			// Evidence: inference only (weakest tier), the connection is where the reply can be answered.
+			// NEEDS-REAL-MAC. Test: test/reply-remote-connection.c
+			reply.associatedConnection = self;
+			result = reply;
 			// `header` is no longer valid
 		} break;
 
@@ -1058,6 +1067,8 @@ invalid_out:
 		// give it its own autoreleasepool to reduce memory usage
 		// (to ensure that the serializer from before is released)
 		result = [[XPC_CLASS(deserializer) process: reply] retain];
+		// QUIRK: see dmxh_async_reply_handler
+		result.associatedConnection = self;
 	}
 
 	return result;
