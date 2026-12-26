@@ -1324,6 +1324,8 @@ invalid_out:
 		if (!message) {
 			xpc_abort("failed to finalize message");
 		}
+		// The message now owns the send-once right of a reply.
+		contents.outgoingPort = MACH_PORT_NULL;
 
 		context = xpc_connection_reply_context_create(self, handler, queue);
 		dispatch_set_context(message, context);
@@ -1366,6 +1368,8 @@ invalid_out:
 		if (!message) {
 			xpc_abort("failed to finalize message");
 		}
+		// The message now owns the send-once right of a reply.
+		contents.outgoingPort = MACH_PORT_NULL;
 
 		reply = dispatch_mach_send_with_result_and_wait_for_reply(this->mach_ctx, message, 0, 0, &sendResult, &sendError);
 

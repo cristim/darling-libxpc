@@ -585,6 +585,8 @@ out:
 		status = ENOMEM;
 		goto out;
 	}
+	// The message now owns the send-once right of a reply.
+	contents.outgoingPort = MACH_PORT_NULL;
 
 	message = [message retain];
 	header = dispatch_mach_msg_get_msg(message, &messageSize);
@@ -675,6 +677,8 @@ out:
 		status = ENOMEM;
 		goto out;
 	}
+	// The message now owns the send-once right of a reply.
+	contents.outgoingPort = MACH_PORT_NULL;
 
 	message = [message retain];
 	header = dispatch_mach_msg_get_msg(message, &messageSize);
@@ -791,6 +795,8 @@ out:
 		status = ENOMEM;
 		goto out;
 	}
+	// The message now owns the send-once right of a reply.
+	contents.outgoingPort = MACH_PORT_NULL;
 
 	message = [message retain];
 	header = dispatch_mach_msg_get_msg(message, &messageSize);
